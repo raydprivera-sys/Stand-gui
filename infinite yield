@@ -1,0 +1,445 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+local CommandRegistry = {}
+CommandRegistry.Commands = {}
+CommandRegistry.Aliases = {}
+
+local history = {}
+local historyIndex = 0
+
+function CommandRegistry.Register(def)
+	local key = string.lower(def.Name)
+	CommandRegistry.Commands[key] = def
+	CommandRegistry.Aliases[key] = key
+
+	if def.Aliases then
+		for _, alias in ipairs(def.Aliases) do
+			CommandRegistry.Aliases[string.lower(alias)] = key
+		end
+	end
+end
+
+function CommandRegistry.Resolve(nameOrAlias)
+	local key = CommandRegistry.Aliases[string.lower(nameOrAlias)]
+	return key and CommandRegistry.Commands[key] or nil
+end
+
+function CommandRegistry.FindPlayer(query)
+	if not query or query == "" or string.lower(query) == "me" then
+		return player
+	end
+
+	local q = string.lower(query)
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if string.find(string.lower(plr.Name), q, 1, true)
+			or string.find(string.lower(plr.DisplayName), q, 1, true)
+		then
+			return plr
+		end
+	end
+	return nil
+end
+
+-- Build UI
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "CommandHubGui"
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.Parent = playerGui
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Name = "CommandBar"
+mainFrame.Size = UDim2.fromOffset(420, 44)
+mainFrame.Position = UDim2.new(0.5, -210, 0.85, 0)
+mainFrame.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
+mainFrame.BorderSizePixel = 0
+mainFrame.Active = true
+mainFrame.Draggable = true
+mainFrame.Parent = screenGui
+
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 10)
+corner.Parent = mainFrame
+
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(70, 80, 105)
+stroke.Thickness = 1
+stroke.Parent = mainFrame
+
+local textBox = Instance.new("TextBox")
+textBox.Size = UDim2.new(1, -24, 1, 0)
+textBox.Position = UDim2.fromOffset(12, 0)
+textBox.BackgroundTransparency = 1
+textBox.ClearTextOnFocus = false
+textBox.Font = Enum.Font.Code
+textBox.PlaceholderText = "Type a command (e.g. fly 80, noclip, speed 32, goto me)..."
+textBox.PlaceholderColor3 = Color3.fromRGB(130, 140, 165)
+textBox.Text = ""
+textBox.TextColor3 = Color3.fromRGB(240, 244, 255)
+textBox.TextSize = 14
+textBox.TextXAlignment = Enum.TextXAlignment.Left
+textBox.Parent = mainFrame
+
+local hintLabel = Instance.new("TextLabel")
+hintLabel.Size = UDim2.new(1, 0, 0, 22)
+hintLabel.Position = UDim2.new(0, 0, -0.58, 0)
+hintLabel.BackgroundTransparency = 1
+hintLabel.Font = Enum.Font.GothamMedium
+hintLabel.Text = "Press ' to focus • Up/Down for history"
+hintLabel.TextColor3 = Color3.fromRGB(165, 175, 200)
+hintLabel.TextSize = 12
+hintLabel.TextXAlignment = Enum.TextXAlignment.Left
+hintLabel.Parent = mainFrame
+
+local function notify(title, message)
+	local toast = Instance.new("Frame")
+	toast.Size = UDim2.fromOffset(290, 56)
+	toast.Position = UDim2.new(1, -310, 1, -80)
+	toast.BackgroundColor3 = Color3.fromRGB(26, 29, 36)
+	toast.BorderSizePixel = 0
+	toast.Parent = screenGui
+
+	local tCorner = Instance.new("UICorner")
+	tCorner.CornerRadius = UDim.new(0, 8)
+	tCorner.Parent = toast
+
+	local tStroke = Instance.new("UIStroke")
+	tStroke.Color = Color3.fromRGB(85, 130, 255)
+	tStroke.Thickness = 1
+	tStroke.Parent = toast
+
+	local titleLbl = Instance.new("TextLabel")
+	titleLbl.Size = UDim2.new(1, -16, 0, 20)
+	titleLbl.Position = UDim2.fromOffset(8, 6)
+	titleLbl.BackgroundTransparency = 1
+	titleLbl.Font = Enum.Font.GothamBold
+	titleLbl.Text = title
+	titleLbl.TextColor3 = Color3.fromRGB(140, 180, 255)
+	titleLbl.TextSize = 13
+	titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+	titleLbl.Parent = toast
+
+	local msgLbl = Instance.new("TextLabel")
+	msgLbl.Size = UDim2.new(1, -16, 0, 22)
+	msgLbl.Position = UDim2.fromOffset(8, 26)
+	msgLbl.BackgroundTransparency = 1
+	msgLbl.Font = Enum.Font.Gotham
+	msgLbl.Text = message
+	msgLbl.TextColor3 = Color3.fromRGB(235, 238, 245)
+	msgLbl.TextSize = 12
+	msgLbl.TextXAlignment = Enum.TextXAlignment.Left
+	msgLbl.TextTruncate = Enum.TextTruncate.AtEnd
+	msgLbl.Parent = toast
+
+	task.delay(2.5, function()
+		local tween = TweenService:Create(toast, TweenInfo.new(0.25), { Position = UDim2.new(1, 20, 1, -80) })
+		tween:Play()
+		tween.Completed:Wait()
+		toast:Destroy()
+	end)
+end
+
+-- Flight State
+local flyEnabled = false
+local flySpeed = 65
+local flyConn = nil
+local flyLV = nil
+local flyAO = nil
+local flyAtt = nil
+
+local function stopFly(humanoid)
+	flyEnabled = false
+	if flyConn then
+		flyConn:Disconnect()
+		flyConn = nil
+	end
+	if flyLV then flyLV:Destroy(); flyLV = nil end
+	if flyAO then flyAO:Destroy(); flyAO = nil end
+	if flyAtt then flyAtt:Destroy(); flyAtt = nil end
+
+	if humanoid and humanoid:GetState() ~= Enum.HumanoidStateType.Dead then
+		humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
+	end
+end
+
+local function startFly(ctx, speedOverride)
+	local root = ctx.RootPart
+	local humanoid = ctx.Humanoid
+	if not root or not humanoid then
+		ctx.Notify("Fly", "Character not ready.")
+		return
+	end
+
+	stopFly(nil)
+	flyEnabled = true
+	if speedOverride then
+		flySpeed = math.clamp(speedOverride, 5, 300)
+	end
+
+	flyAtt = Instance.new("Attachment")
+	flyAtt.Parent = root
+
+	flyLV = Instance.new("LinearVelocity")
+	flyLV.Attachment0 = flyAtt
+	flyLV.MaxForce = math.huge
+	flyLV.RelativeTo = Enum.ActuatorRelativeTo.World
+	flyLV.VectorVelocity = Vector3.zero
+	flyLV.Parent = root
+
+	flyAO = Instance.new("AlignOrientation")
+	flyAO.Attachment0 = flyAtt
+	flyAO.Mode = Enum.OrientationAlignmentMode.OneAttachment
+	flyAO.MaxTorque = math.huge
+	flyAO.Responsiveness = 25
+	flyAO.Parent = root
+
+	humanoid:ChangeState(Enum.HumanoidStateType.Physics)
+
+	local cam = workspace.CurrentCamera
+	flyConn = RunService.RenderStepped:Connect(function()
+		if not flyEnabled or not root.Parent or not flyLV or not flyAO then
+			stopFly(humanoid)
+			return
+		end
+
+		local cf = cam.CFrame
+		local dir = Vector3.zero
+		if UserInputService:IsKeyDown(Enum.KeyCode.W) then dir = dir + cf.LookVector end
+		if UserInputService:IsKeyDown(Enum.KeyCode.S) then dir = dir - cf.LookVector end
+		if UserInputService:IsKeyDown(Enum.KeyCode.A) then dir = dir - cf.RightVector end
+		if UserInputService:IsKeyDown(Enum.KeyCode.D) then dir = dir + cf.RightVector end
+		if UserInputService:IsKeyDown(Enum.KeyCode.Space) then dir = dir + Vector3.yAxis end
+		if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) then dir = dir - Vector3.yAxis end
+
+		if dir.Magnitude > 0 then
+			dir = dir.Unit
+		end
+
+		local mult = UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) and 1.75 or 1
+		flyLV.VectorVelocity = dir * (flySpeed * mult)
+
+		local flatLook = Vector3.new(cf.LookVector.X, 0, cf.LookVector.Z)
+		if flatLook.Magnitude > 0.001 then
+			flyAO.CFrame = CFrame.lookAt(root.Position, root.Position + flatLook.Unit)
+		end
+	end)
+end
+
+-- Noclip State
+local noclipEnabled = false
+local noclipConn = nil
+
+local function setNoclip(char, enable)
+	noclipEnabled = enable
+	if noclipConn then
+		noclipConn:Disconnect()
+		noclipConn = nil
+	end
+	if not char then return end
+
+	if enable then
+		noclipConn = RunService.Stepped:Connect(function()
+			if not noclipEnabled or not char.Parent then
+				setNoclip(nil, false)
+				return
+			end
+			for _, part in ipairs(char:GetDescendants()) do
+				if part:IsA("BasePart") then
+					part.CanCollide = false
+				end
+			end
+		end)
+	end
+end
+
+-- Commands
+CommandRegistry.Register({
+	Name = "fly",
+	Aliases = { "f" },
+	Description = "Toggle flight or set flight speed",
+	Usage = "fly [speed]",
+	Run = function(ctx, args)
+		local speed = tonumber(args[1])
+		if flyEnabled and not speed then
+			stopFly(ctx.Humanoid)
+			ctx.Notify("Flight", "Disabled")
+		else
+			startFly(ctx, speed)
+			ctx.Notify("Flight", "Enabled (Speed: " .. tostring(flySpeed) .. ")")
+		end
+	end,
+})
+
+CommandRegistry.Register({
+	Name = "unfly",
+	Aliases = { "uf" },
+	Description = "Disable flight",
+	Usage = "unfly",
+	Run = function(ctx)
+		stopFly(ctx.Humanoid)
+		ctx.Notify("Flight", "Disabled")
+	end,
+})
+
+CommandRegistry.Register({
+	Name = "noclip",
+	Aliases = { "nc", "clip" },
+	Description = "Toggle walking/flying through parts",
+	Usage = "noclip",
+	Run = function(ctx)
+		setNoclip(ctx.Character, not noclipEnabled)
+		ctx.Notify("Noclip", noclipEnabled and "Enabled" or "Disabled")
+	end,
+})
+
+CommandRegistry.Register({
+	Name = "speed",
+	Aliases = { "ws", "walkspeed" },
+	Description = "Set character WalkSpeed",
+	Usage = "speed <number>",
+	Run = function(ctx, args)
+		local val = tonumber(args[1])
+		if not val or not ctx.Humanoid then
+			ctx.Notify("Speed", "Usage: speed <number>")
+			return
+		end
+		ctx.Humanoid.WalkSpeed = math.clamp(val, 0, 500)
+		ctx.Notify("Speed", "WalkSpeed set to " .. tostring(ctx.Humanoid.WalkSpeed))
+	end,
+})
+
+CommandRegistry.Register({
+	Name = "jump",
+	Aliases = { "jp", "jumppower" },
+	Description = "Set character JumpPower",
+	Usage = "jump <number>",
+	Run = function(ctx, args)
+		local val = tonumber(args[1])
+		if not val or not ctx.Humanoid then
+			ctx.Notify("Jump", "Usage: jump <number>")
+			return
+		end
+		ctx.Humanoid.UseJumpPower = true
+		ctx.Humanoid.JumpPower = math.clamp(val, 0, 500)
+		ctx.Notify("Jump", "JumpPower set to " .. tostring(ctx.Humanoid.JumpPower))
+	end,
+})
+
+CommandRegistry.Register({
+	Name = "goto",
+	Aliases = { "tp", "to" },
+	Description = "Teleport to a player",
+	Usage = "goto <player>",
+	Run = function(ctx, args)
+		local target = CommandRegistry.FindPlayer(args[1])
+		if not target or not target.Character or not ctx.RootPart then
+			ctx.Notify("Teleport", "Target player or character not found.")
+			return
+		end
+		local targetRoot = target.Character:FindFirstChild("HumanoidRootPart")
+		if targetRoot then
+			ctx.RootPart.CFrame = targetRoot.CFrame * CFrame.new(0, 0, -4)
+			ctx.Notify("Teleport", "Teleported to " .. target.DisplayName)
+		end
+	end,
+})
+
+CommandRegistry.Register({
+	Name = "cmds",
+	Aliases = { "help", "commands" },
+	Description = "List all registered commands in output",
+	Usage = "cmds",
+	Run = function(ctx)
+		local list = {}
+		for _, cmd in pairs(CommandRegistry.Commands) do
+			table.insert(list, cmd.Name)
+		end
+		table.sort(list)
+		print("[CommandHub] Commands:", table.concat(list, ", "))
+		ctx.Notify("Commands", "Printed " .. tostring(#list) .. " commands to Output.")
+	end,
+})
+
+local function buildContext()
+	local char = player.Character
+	local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	return {
+		Player = player,
+		Character = char,
+		RootPart = root,
+		Humanoid = humanoid,
+		Notify = notify,
+	}
+end
+
+local function executeLine(raw)
+	local trimmed = string.match(raw, "^%s*(.-)%s*$")
+	if not trimmed or trimmed == "" then
+		return
+	end
+
+	table.insert(history, 1, trimmed)
+	historyIndex = 0
+
+	local parts = string.split(trimmed, " ")
+	local cmdName = table.remove(parts, 1)
+	if not cmdName then
+		return
+	end
+
+	local cmd = CommandRegistry.Resolve(cmdName)
+	if not cmd then
+		notify("Unknown Command", "No command named '" .. cmdName .. "'. Type 'cmds' for list.")
+		return
+	end
+
+	local ctx = buildContext()
+	local ok, err = pcall(cmd.Run, ctx, parts)
+	if not ok then
+		warn("[CommandHub Error]:", err)
+		notify("Command Error", tostring(err))
+	end
+end
+
+textBox:GetPropertyChangedSignal("Text"):Connect(function()
+	local firstWord = string.match(textBox.Text, "^%s*(%S+)")
+	if not firstWord then
+		hintLabel.Text = "Press ' to focus • Up/Down for history"
+		return
+	end
+	local cmd = CommandRegistry.Resolve(firstWord)
+	if cmd then
+		hintLabel.Text = (cmd.Usage or cmd.Name) .. " — " .. cmd.Description
+	else
+		hintLabel.Text = "Unknown command: " .. firstWord
+	end
+end)
+
+textBox.FocusLost:Connect(function(enterPressed)
+	if enterPressed then
+		local text = textBox.Text
+		textBox.Text = ""
+		executeLine(text)
+	end
+end)
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if input.KeyCode == Enum.KeyCode.Quote and not gameProcessed then
+		textBox:CaptureFocus()
+	elseif textBox:IsFocused() then
+		if input.KeyCode == Enum.KeyCode.Up and #history > 0 then
+			historyIndex = math.clamp(historyIndex + 1, 1, #history)
+			textBox.Text = history[historyIndex]
+		elseif input.KeyCode == Enum.KeyCode.Down and #history > 0 then
+			historyIndex = math.clamp(historyIndex - 1, 0, #history)
+			textBox.Text = historyIndex == 0 and "" or history[historyIndex]
+		end
+	end
+end)
